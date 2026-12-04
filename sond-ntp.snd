@@ -1,0 +1,423 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// sond-ntp: keeps the box's clock on time from several NTP servers of different operators.
+//
+// Contract (a service of the box's supervisor: `ntp /bin/sond-ntp <server> <server> [<server>]`):
+//   Each round asks every server once (NTPv4 client mode, RFC 5905) and keeps the replies that
+//   answer OUR request (origin timestamp), come from a synchronised server (leap != 3, stratum
+//   1..15) and have a sane round trip. The clock moves only when at least two of the answers
+//   agree within NTP_AGREE_NS and they are a majority: one server, however wrong, is outvoted, and
+//   no single answer is ever enough. Offsets of NTP_STEP_NS or more step the clock
+//   (clock_settime); smaller ones are slewed by the kernel (adjtimex, single-shot offset), so time
+//   never runs backwards in normal operation.
+//   A server is "host" or "host:port"; a host is a name (asked to /etc/resolv.conf's resolver
+//   every round, so a provider that moves its addresses is followed) or a dotted IPv4.
+//   Rounds every NTP_POLL_FAST_S until the first agreement, then every NTP_POLL_S.
+//   One line per round to stderr: what was decided and why.
+//   `--once` runs a single round and exits 0 when it applied an agreement; `--dry-run` decides
+//   without touching the clock.
+
+include "any/strings.snd"
+include "x86_64/linux/io.snd"
+include "x86_64/linux/net.snd"
+include "x86_64/linux/udp.snd"
+include "x86_64/linux/poll.snd"
+include "x86_64/linux/dns.snd"
+include "x86_64/linux/syscall-nums.snd"
+
+let NTP_SYS_clock_settime = 227
+let NTP_SYS_adjtimex = 159
+let NTP_CLOCK_REALTIME = 0
+
+let NTP_PACKET = 48
+let NTP_PORT = 123
+// Seconds from 1900-01-01 (the NTP era) to 1970-01-01 (the Unix epoch).
+let NTP_UNIX_OFFSET_S = 2208988800
+let NS_PER_S = 1000000000
+
+// A round trip longer than this says nothing useful about the offset.
+let NTP_MAX_DELAY_NS = 2000000000
+// Two answers agree when their offsets are this close (well above network jitter, well below any
+// error worth correcting by vote).
+let NTP_AGREE_NS = 100000000
+// From this offset on, the clock is stepped instead of slewed (as ntpd's default step threshold).
+let NTP_STEP_NS = 128000000
+let NTP_WAIT_MS = 1500
+let NTP_POLL_FAST_S = 64
+let NTP_POLL_S = 1024
+
+let NTP_ESHORT = -101
+let NTP_EMODE = -102
+let NTP_EUNSYNC = -103
+let NTP_ESTRATUM = -104
+let NTP_EORIGIN = -105
+let NTP_EDELAY = -106
+let NTP_ETIMEOUT = -107
+let NTP_ENOAGREE = -108
+let NTP_ERESOLVE = -109
+
+// Adjtimex modes (uapi/linux/timex.h): a single-shot offset, slewed at the kernel's own rate.
+let NTP_ADJ_OFFSET_SINGLESHOT = 0x8001
+
+let ARG_ONCE: string = "--once"
+let ARG_DRY: string = "--dry-run"
+
+let mut ntp_pkt[8]
+let mut ntp_hostbuf[32]
+let mut ntp_timex[26]
+let mut ntp_ts[2]
+let mut ntp_sa[2]
+let mut ntp_alen[1]
+
+// ── timestamps ──────────────────────────────────────────────────────────────────────────────
+
+// The realtime clock in ns since the Unix epoch.
+fn ntp_now_ns() -> i64 {
+    syscall(SYS_clock_gettime, NTP_CLOCK_REALTIME, ntp_ts, 0)
+    ntp_ts[0] * NS_PER_S + ntp_ts[1]
+}
+
+fn ntp_put_be32(p: i64, v: i64) {
+    poke8(p, (v >>> 24) & 0xff)
+    poke8(p + 1, (v >>> 16) & 0xff)
+    poke8(p + 2, (v >>> 8) & 0xff)
+    poke8(p + 3, v & 0xff)
+}
+
+fn ntp_get_be32(p: i64) -> i64 {
+    (peek8(p) << 24) | (peek8(p + 1) << 16) | (peek8(p + 2) << 8) | peek8(p + 3)
+}
+
+// Writes ns since the Unix epoch as an NTP timestamp (32-bit seconds since 1900, 32-bit fraction).
+fn ntp_put_ts(p: i64, ns: i64) {
+    let s = ns / NS_PER_S
+    let rem = ns % NS_PER_S
+    ntp_put_be32(p, (s + NTP_UNIX_OFFSET_S) & 0xffffffff)
+    // rem < 2^30, so rem << 32 overflows: divide first, in two halves of 16 bits.
+    let hi = (rem << 16) / NS_PER_S
+    let lo = (((rem << 16) % NS_PER_S) << 16) / NS_PER_S
+    ntp_put_be32(p + 4, ((hi << 16) | lo) & 0xffffffff)
+}
+
+// Reads an NTP timestamp as ns since the Unix epoch. Era 0 (1900-2036) and, past 2036-02-07,
+// era 1: a seconds field below 2^31 is taken as era 1, as RFC 5905 §6 suggests.
+fn ntp_get_ts(p: i64) -> i64 {
+    let mut s = ntp_get_be32(p)
+    if s < 0x80000000 { s = s + 0x100000000 }
+    let frac = ntp_get_be32(p + 4)
+    // frac < 2^32 and NS_PER_S < 2^30: the product fits in 63 bits.
+    (s - NTP_UNIX_OFFSET_S) * NS_PER_S + ((frac * NS_PER_S + 0x80000000) >>> 32)
+}
+
+// ── the packet ──────────────────────────────────────────────────────────────────────────────
+
+// A client request: LI 0, version 4, mode 3, with t1 as its transmit timestamp. Returns 48.
+fn ntp_request_build(buf: i64, t1: i64) -> i64 {
+    let mut i = 0
+    for i < NTP_PACKET {
+        poke8(buf + i, 0)
+        i = i + 1
+    }
+    poke8(buf, 0x23)
+    ntp_put_ts(buf + 40, t1)
+    NTP_PACKET
+}
+
+fn ntp_offset(t1: i64, t2: i64, t3: i64, t4: i64) -> i64 {
+    ((t2 - t1) + (t3 - t4)) / 2
+}
+
+fn ntp_delay(t1: i64, t2: i64, t3: i64, t4: i64) -> i64 {
+    (t4 - t1) - (t3 - t2)
+}
+
+// Checks a reply to the request sent at t1 and received at t4; writes the offset to out[0].
+// 0, or the reason it is refused.
+fn ntp_reply_offset(buf: i64, n: i64, t1: i64, t4: i64, out: i64) -> i64 {
+    if n < NTP_PACKET { return NTP_ESHORT }
+    let b0 = peek8(buf)
+    if (b0 & 7) != 4 { return NTP_EMODE }
+    if (b0 >>> 6) == 3 { return NTP_EUNSYNC }
+    let stratum = peek8(buf + 1)
+    if stratum < 1 || stratum > 15 { return NTP_ESTRATUM }
+    // The origin must be the transmit timestamp we sent, byte for byte.
+    ntp_put_ts(ntp_hostbuf, t1)
+    let mut i = 0
+    for i < 8 {
+        if peek8(buf + 24 + i) != peek8(ntp_hostbuf + i) { return NTP_EORIGIN }
+        i = i + 1
+    }
+    let t2 = ntp_get_ts(buf + 32)
+    let t3 = ntp_get_ts(buf + 40)
+    let d = ntp_delay(t1, t2, t3, t4)
+    if d < 0 || d > NTP_MAX_DELAY_NS { return NTP_EDELAY }
+    poke64(out, ntp_offset(t1, t2, t3, t4))
+    0
+}
+
+// ── the vote ────────────────────────────────────────────────────────────────────────────────
+
+fn ntp_abs(x: i64) -> i64 {
+    if x < 0 { -x } else { x }
+}
+
+// Of n offsets, finds the one with the most others within NTP_AGREE_NS of it. Returns how many
+// agree (itself included) and writes that offset to out[0], when at least 2 agree and they are
+// more than half of the answers; 0 otherwise, with out untouched.
+fn ntp_agree(offs: i64, n: i64, out: i64) -> i64 {
+    let mut best = 0
+    let mut best_i = 0
+    let mut i = 0
+    for i < n {
+        let mut c = 0
+        let mut j = 0
+        for j < n {
+            if ntp_abs(peek64(offs + j * 8) - peek64(offs + i * 8)) <= NTP_AGREE_NS { c = c + 1 }
+            j = j + 1
+        }
+        // On a tie, the middle value of the cluster wins over its edges.
+        if c > best {
+            best = c
+            best_i = i
+        }
+        i = i + 1
+    }
+    if best < 2 || best * 2 <= n { return 0 }
+    // The median of the agreeing cluster.
+    let pivot = peek64(offs + best_i * 8)
+    let mut lo = 0
+    let mut k = 0
+    for k < n {
+        let v = peek64(offs + k * 8)
+        if ntp_abs(v - pivot) <= NTP_AGREE_NS {
+            let mut below = 0
+            let mut eq = 0
+            let mut m = 0
+            for m < n {
+                let w = peek64(offs + m * 8)
+                if ntp_abs(w - pivot) <= NTP_AGREE_NS {
+                    if w < v { below = below + 1 }
+                    if w == v { eq = eq + 1 }
+                }
+                m = m + 1
+            }
+            if below <= (best - 1) / 2 && below + eq > (best - 1) / 2 { lo = v }
+        }
+        k = k + 1
+    }
+    poke64(out, lo)
+    best
+}
+
+fn ntp_must_step(off: i64) -> bool {
+    ntp_abs(off) >= NTP_STEP_NS
+}
+
+// ── server names ────────────────────────────────────────────────────────────────────────────
+
+fn ntp_colon(s: i64) -> i64 {
+    let mut i = 0
+    for peek8(s + i) != 0 {
+        if peek8(s + i) == ':' { return i }
+        i = i + 1
+    }
+    -1
+}
+
+fn ntp_port_of(s: i64) -> i64 {
+    let c = ntp_colon(s)
+    if c < 0 { return NTP_PORT }
+    atoi(s + c + 1)
+}
+
+fn ntp_host_len(s: i64) -> i64 {
+    let c = ntp_colon(s)
+    if c < 0 { return strlen(s) }
+    c
+}
+
+// The IPv4 address of a server name (dotted or resolved), or a negative error.
+fn ntp_address(s: i64) -> i64 {
+    let n = ntp_host_len(s)
+    if n <= 0 || n >= 255 { return NTP_ERESOLVE }
+    memcpy(ntp_hostbuf, s, n)
+    poke8(ntp_hostbuf + n, 0)
+    let ip = dns_parse_ipv4(ntp_hostbuf)
+    if ip >= 0 { return ip }
+    let r = dns_resolve(ntp_hostbuf)
+    if r < 0 { return NTP_ERESOLVE }
+    r
+}
+
+// ── the exchange ────────────────────────────────────────────────────────────────────────────
+
+// The local port a socket is bound to (host order), or a negative error.
+fn ntp_bound_port(fd: i64) -> i64 {
+    ntp_alen[0] = 16
+    let r = syscall(SYS_getsockname, fd, ntp_sa, ntp_alen)
+    if r < 0 { return r }
+    sockaddr_in_port(ntp_sa)
+}
+
+// Sends a request to `sa` and returns its transmit time t1 (ns), or a negative error.
+fn ntp_send(fd: i64, sa: i64) -> i64 {
+    let t1 = ntp_now_ns()
+    ntp_request_build(ntp_pkt, t1)
+    let r = sendto_sock(fd, ntp_pkt, NTP_PACKET, 0, sa, 16)
+    if r < 0 { return r }
+    t1
+}
+
+// Waits up to `ms` for the reply to the request sent at t1; writes its offset to out[0]. 0, or why
+// there is none.
+fn ntp_receive(fd: i64, t1: i64, ms: i64, out: i64) -> i64 {
+    let deadline = ntp_now_ns() + ms * 1000000
+    for {
+        let left = (deadline - ntp_now_ns()) / 1000000
+        if left <= 0 { return NTP_ETIMEOUT }
+        if poll_readable(fd, left) <= 0 { return NTP_ETIMEOUT }
+        let n = recvfrom_sock(fd, ntp_pkt, 64, 0, 0, 0)
+        let t4 = ntp_now_ns()
+        if n < 0 { return NTP_ETIMEOUT }
+        let r = ntp_reply_offset(ntp_pkt, n, t1, t4, out)
+        // A stray datagram (not the answer to this request) does not end the wait.
+        if r != NTP_EORIGIN { return r }
+    }
+}
+
+// Asks one server; 0 with its offset in out[0], or why not.
+fn ntp_query(server: i64, ms: i64, out: i64) -> i64 {
+    let ip = ntp_address(server)
+    if ip < 0 { return ip }
+    let fd = udp_socket()
+    if fd < 0 { return fd }
+    sockaddr_in_build(ntp_sa, ip, ntp_port_of(server))
+    let mut r = connect_sock(fd, ntp_sa, 16)
+    if r >= 0 {
+        let t1 = ntp_send(fd, ntp_sa)
+        r = if t1 < 0 { t1 } else { ntp_receive(fd, t1, ms, out) }
+    }
+    close_fd(fd)
+    r
+}
+
+// ── applying ────────────────────────────────────────────────────────────────────────────────
+
+fn ntp_step(off: i64) -> i64 {
+    let t = ntp_now_ns() + off
+    ntp_ts[0] = t / NS_PER_S
+    ntp_ts[1] = t % NS_PER_S
+    syscall(NTP_SYS_clock_settime, NTP_CLOCK_REALTIME, ntp_ts, 0)
+}
+
+fn ntp_slew(off: i64) -> i64 {
+    let mut i = 0
+    for i < 26 {
+        ntp_timex[i] = 0
+        i = i + 1
+    }
+    // struct timex: unsigned int modes at 0; long offset at 8 (microseconds).
+    poke32(ntp_timex, NTP_ADJ_OFFSET_SINGLESHOT)
+    ntp_timex[1] = off / 1000
+    syscall(NTP_SYS_adjtimex, ntp_timex, 0, 0)
+}
+
+// ── a round ─────────────────────────────────────────────────────────────────────────────────
+
+fn ntp_say(msg: string, num: i64) {
+    ntp_say_bytes(msg.utf8, num)
+}
+
+// The same line for text that is not a literal: a server name from argv.
+fn ntp_say_bytes(msg: i64, num: i64) {
+    write(2, "sond-ntp: ")
+    write_buf(2, msg, strlen(msg))
+    if num != 0 {
+        write(2, " ")
+        let d = itoa(num, ntp_hostbuf)
+        write_buf(2, ntp_hostbuf, d)
+    }
+    write(2, "\n")
+}
+
+// One round over up to three servers (0 for an absent one). Returns 0 when an agreement was
+// applied (or would have been, with dry), NTP_ENOAGREE otherwise.
+fn ntp_round(a: i64, b: i64, c: i64, n: i64, dry: bool, ms: i64) -> i64 {
+    let offs[3]
+    let got[1]
+    let mut k = 0
+    let mut i = 0
+    for i < n {
+        let s = if i == 0 { a } else if i == 1 { b } else { c }
+        if s != 0 {
+            let r = ntp_query(s, ms, got)
+            if r == 0 && k < 3 {
+                offs[k] = got[0]
+                k = k + 1
+            } else if r != 0 {
+                ntp_say_bytes(s, r)
+            }
+        }
+        i = i + 1
+    }
+    let pick[1]
+    let agree = ntp_agree(offs, k, pick)
+    if agree == 0 {
+        ntp_say("no agreement, clock untouched; answers:", k)
+        return NTP_ENOAGREE
+    }
+    if dry {
+        ntp_say("dry run, offset ns:", pick[0])
+        return 0
+    }
+    let r = if ntp_must_step(pick[0]) { ntp_step(pick[0]) } else { ntp_slew(pick[0]) }
+    if r < 0 {
+        ntp_say("the kernel refused the adjustment:", r)
+        return NTP_ENOAGREE
+    }
+    if ntp_must_step(pick[0]) {
+        ntp_say("stepped by ns:", pick[0])
+    } else {
+        ntp_say("slewing by ns:", pick[0])
+    }
+    0
+}
+
+fn ntp_sleep(secs: i64) {
+    ntp_ts[0] = secs
+    ntp_ts[1] = 0
+    syscall(SYS_nanosleep, ntp_ts, 0, 0)
+}
+
+fn main() -> i64 {
+    let mut once = false
+    let mut dry = false
+    let srv[3]
+    let mut n = 0
+    let mut i = 1
+    for i < argc() {
+        let a = argv(i)
+        if streq(a, ARG_ONCE.utf8) == 1 {
+            once = true
+        } else if streq(a, ARG_DRY.utf8) == 1 {
+            dry = true
+        } else if n < 3 {
+            srv[n] = a
+            n = n + 1
+        }
+        i = i + 1
+    }
+    if n < 2 {
+        ntp_say("usage: sond-ntp [--once] [--dry-run] <server> <server> [<server>]", 0)
+        return 2
+    }
+    let mut synced = false
+    for {
+        let r = ntp_round(srv[0], srv[1], if n > 2 { srv[2] } else { 0 }, n, dry, NTP_WAIT_MS)
+        if once { return if r == 0 { 0 } else { 1 } }
+        if r == 0 { synced = true }
+        ntp_sleep(if synced { NTP_POLL_S } else { NTP_POLL_FAST_S })
+    }
+    0
+}
