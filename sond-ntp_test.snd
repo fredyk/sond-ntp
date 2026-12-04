@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Jhon Magdalena Vila and the Sond contributors
+//
+// Tests for sond-ntp.snd. Hermetic: the exchange runs between two loopback sockets of this
+// process, and nothing here sets the clock or asks the network anything.
+
+include "sond-ntp.snd"
+include "x86_64/linux/testing.snd"
+
+let mut req[8]
+let mut rep[8]
+let mut offs[8]
+let mut sa[2]
+let mut res[2]
+
+// 2026-12-04 08:00:00 UTC plus 250 ms, in ns since the Unix epoch.
+let T_NS = 1796371200250000000
+
+// Writes a server reply into `rep` for the request in `req`: origin = the request's transmit
+// timestamp, receive and transmit = the times given, mode 4, the stratum and leap given.
+fn make_reply(t2: i64, t3: i64, stratum: i64, leap: i64) {
+    let mut i = 0
+    for i < 48 {
+        poke8(rep + i, 0)
+        i = i + 1
+    }
+    poke8(rep, (leap << 6) | (4 << 3) | 4)
+    poke8(rep + 1, stratum)
+    i = 0
+    for i < 8 {
+        poke8(rep + 24 + i, peek8(req + 40 + i))
+        i = i + 1
+    }
+    ntp_put_ts(rep + 32, t2)
+    ntp_put_ts(rep + 40, t3)
+}
+
+test "a request is a 48-byte NTPv4 client packet carrying our transmit time" {
+    assert_eq(ntp_request_build(req, T_NS), 48)
+    assert_eq(peek8(req), 0x23) // LI 0, version 4, mode 3 (client)
+    assert_eq(ntp_get_ts(req + 40), T_NS)
+}
+
+test "a timestamp survives the NTP era encoding to within a nanosecond" {
+    ntp_put_ts(rep, T_NS)
+    let back = ntp_get_ts(rep)
+    assert(back - T_NS <= 1)
+    assert(T_NS - back <= 1)
+    // 1900-01-01 + 3 974 976 000 s is 2025-12-16: the seconds field is unsigned 32-bit.
+    assert_eq(peek8(rep) >= 0xec, true)
+}
+
+test "offset and delay follow RFC 5905 from the four timestamps" {
+    // The server is 2 s ahead; 40 ms each way; 10 ms inside the server.
+    let t1 = T_NS
+    let t2 = t1 + 2000000000 + 40000000
+    let t3 = t2 + 10000000
+    let t4 = t1 + 90000000
+    assert_eq(ntp_offset(t1, t2, t3, t4), 2000000000)
+    assert_eq(ntp_delay(t1, t2, t3, t4), 80000000)
+}
+
+test "a good reply is accepted and gives its offset" {
+    ntp_request_build(req, T_NS)
+    make_reply(T_NS + 1040000000, T_NS + 1050000000, 2, 0)
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS + 90000000, res), 0)
+    assert_eq(res[0], 1000000000)
+}
+
+test "a reply that is not an answer to OUR request is refused" {
+    ntp_request_build(req, T_NS)
+    make_reply(T_NS, T_NS, 2, 0)
+    poke8(rep + 31, peek8(rep + 31) ^ 1) // origin differs from what we sent
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS, res), NTP_EORIGIN)
+}
+
+test "short, non-server, unsynchronised and kiss-of-death replies are refused" {
+    ntp_request_build(req, T_NS)
+    make_reply(T_NS, T_NS, 2, 0)
+    assert_eq(ntp_reply_offset(rep, 47, T_NS, T_NS, res), NTP_ESHORT)
+    poke8(rep, (4 << 3) | 3) // mode 3: a client, not a server
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS, res), NTP_EMODE)
+    make_reply(T_NS, T_NS, 2, 3) // leap 3: the server's clock is not synchronised
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS, res), NTP_EUNSYNC)
+    make_reply(T_NS, T_NS, 0, 0) // stratum 0: kiss-of-death
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS, res), NTP_ESTRATUM)
+    make_reply(T_NS, T_NS, 16, 0)
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS, res), NTP_ESTRATUM)
+}
+
+test "a reply whose round trip is negative or longer than the limit is refused" {
+    ntp_request_build(req, T_NS)
+    make_reply(T_NS, T_NS + 500000000, 2, 0) // the server took longer than our round trip
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS + 100000000, res), NTP_EDELAY)
+    make_reply(T_NS, T_NS, 2, 0)
+    assert_eq(ntp_reply_offset(rep, 48, T_NS, T_NS + NTP_MAX_DELAY_NS + 1, res), NTP_EDELAY)
+}
+
+test "three servers that agree give their middle offset" {
+    offs[0] = 30000000
+    offs[1] = 10000000
+    offs[2] = 20000000
+    assert_eq(ntp_agree(offs, 3, res), 3)
+    assert_eq(res[0], 20000000)
+}
+
+test "one server that lies is outvoted by the two that agree" {
+    offs[0] = 12000000
+    offs[1] = 3600000000000 // an hour off
+    offs[2] = 15000000
+    assert_eq(ntp_agree(offs, 3, res), 2)
+    assert(res[0] == 12000000 || res[0] == 15000000)
+}
+
+test "without two servers that agree, the clock is not touched" {
+    offs[0] = 0
+    offs[1] = 5000000000
+    offs[2] = -5000000000
+    assert_eq(ntp_agree(offs, 3, res), 0)
+    offs[0] = 7000000
+    assert_eq(ntp_agree(offs, 1, res), 0) // one answer alone is never enough
+    offs[1] = 9000000
+    assert_eq(ntp_agree(offs, 2, res), 2) // two of two that agree are
+}
+
+test "a large offset steps the clock, a small one slews it" {
+    assert_eq(ntp_must_step(NTP_STEP_NS), true)
+    assert_eq(ntp_must_step(-NTP_STEP_NS), true)
+    assert_eq(ntp_must_step(NTP_STEP_NS - 1), false)
+    assert_eq(ntp_must_step(-(NTP_STEP_NS - 1)), false)
+}
+
+test "server names take an optional port" {
+    assert_eq(ntp_port_of("time.example:1123"), 1123)
+    assert_eq(ntp_port_of("time.example"), 123)
+    assert_eq(ntp_host_len("time.example:1123"), 12)
+    assert_eq(ntp_host_len("time.example"), 12)
+}
+
+test "an exchange over loopback: send, the server answers, the offset comes back" {
+    let srv = udp_socket()
+    assert(srv >= 0)
+    sockaddr_in_build(sa, 0x7f000001, 0)
+    assert_eq(bind_sock(srv, sa, 16), 0)
+    let port = ntp_bound_port(srv)
+    assert(port > 0)
+    let cli = udp_socket()
+    assert(cli >= 0)
+    sockaddr_in_build(sa, 0x7f000001, port)
+    let t1 = ntp_send(cli, sa)
+    assert(t1 > 0)
+    // The server's side, by hand: read the request, answer 3 s ahead.
+    let got = recvfrom_sock(srv, req, 64, 0, 0, 0)
+    assert_eq(got, 48)
+    let now = ntp_now_ns()
+    make_reply(now + 3000000000, now + 3000000000, 1, 0)
+    sockaddr_in_build(sa, 0x7f000001, ntp_bound_port(cli))
+    assert_eq(sendto_sock(srv, rep, 48, 0, sa, 16), 48)
+    assert_eq(ntp_receive(cli, t1, 1000, res), 0)
+    // 3 s, give or take the loopback round trip.
+    assert(res[0] > 2900000000)
+    assert(res[0] < 3100000000)
+}
+
+test "nobody answering is a timeout, not a hang" {
+    let cli = udp_socket()
+    assert(cli >= 0)
+    assert_eq(ntp_receive(cli, ntp_now_ns(), 50, res), NTP_ETIMEOUT)
+}
+
+test "a dry run against three loopback servers decides without touching the clock" {
+    // No server is listening: every query times out, and with no answers nothing is applied.
+    assert_eq(ntp_round("127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", 3, true, 50), NTP_ENOAGREE)
+}
